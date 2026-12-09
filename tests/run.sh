@@ -8,6 +8,16 @@ set -uo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 
+# Many tests sandbox HOME so they never touch the real ~/.sapa or ~/.claude.
+# Python finds user-installed packages (PyYAML, which the config reader needs)
+# under a base derived from HOME, so a sandboxed HOME would hide them. Pin the
+# real user base before any test moves HOME: the sandbox is about sapa's files,
+# not about which Python packages are installed.
+if [ -z "${PYTHONUSERBASE:-}" ]; then
+  PYTHONUSERBASE="$(python3 -m site --user-base 2>/dev/null || true)"
+  [ -n "$PYTHONUSERBASE" ] && export PYTHONUSERBASE
+fi
+
 fail=0
 run() {
   echo "===== $1 ====="
