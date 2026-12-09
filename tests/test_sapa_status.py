@@ -14,11 +14,14 @@ The registry is redirected with SAPA_STATUS_DIR so nothing touches the real
 need not be real git repos (git resolution falls back to the basename).
 """
 
+import atexit
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 STATUS = os.path.join(HERE, "..", "bin", "sapa-status")
@@ -39,15 +42,26 @@ def bad(msg):
     fail += 1
 
 
-def run(args, start, status_dir, stdin=None):
+# Sandbox HOME for the whole file: `sapa status --stage` reads `on_stage:` from
+# ~/.sapa/settings.yaml, and a test must never run the developer's real hook.
+SANDBOX_HOME = tempfile.mkdtemp(prefix="sapa-status-home-")
+atexit.register(shutil.rmtree, SANDBOX_HOME, ignore_errors=True)
+SETTINGS = os.path.join(HERE, "..", "bin", "sapa-settings")
+
+
+def run(args, start, status_dir, stdin=None, env_extra=None, cwd=None):
     env = dict(os.environ)
+    env["HOME"] = SANDBOX_HOME
+    env.pop("SAPA_STATUS_ON_STAGE", None)
+    env.pop("SAPA_STATUS_HOOK_TIMEOUT", None)
+    env.update(env_extra or {})
     env["SAPA_STATUS_DIR"] = status_dir
     # PWD is what sapa-status defaults --start to; set it too so the default path
     # is exercised, but pass --start explicitly for determinism.
     env["PWD"] = start
     return subprocess.run(
         [STATUS, *args, "--start", start],
-        input=stdin,
+        input=stdin, cwd=cwd,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
     )
 
@@ -288,6 +302,157 @@ with tempfile.TemporaryDirectory() as d:
         ok("--active self-guards outside a sapa stream")
     else:
         bad("--active self-guard failed (rc=%d, new: %r)" % (r.returncode, after - before))
+
+    # --- on_stage: the personal hook `--stage` runs when the stage changes ---
+    # The hook appends one line per run to a log: every SAPA_* variable, a variable
+    # only the caller exported, and its cwd. Counting lines says how often it ran.
+    hook_log = os.path.join(d, "hook.log")
+    HOOK = ('printf "%s|%s|%s|%s|%s|%s|%s|%s\\n" "$SAPA_STREAM" "$SAPA_BRANCH" '
+            '"$SAPA_WORKTREE" "$SAPA_STAGE" "$SAPA_PREVIOUS_STAGE" "$SAPA_STATE" '
+            '"$CALLER_ONLY" "$(pwd)" >> ' + hook_log + '; echo hook-said-this')
+
+    def hook_lines():
+        if not os.path.exists(hook_log):
+            return []
+        with open(hook_log, encoding="utf-8") as f:
+            return f.read().splitlines()
+
+    # A real git repo on a branch named differently from the worktree directory,
+    # so SAPA_STREAM (the basename) and SAPA_BRANCH (the branch) can't be swapped
+    # without a test noticing.
+    _, hwt, hstream = make_stream(os.path.join(d, "hook"), branch="149-hooked")
+    hbranch = "149-hooked-branch"
+    subprocess.run(["git", "init", "-q", hwt], check=True)
+    subprocess.run(["git", "-C", hwt, "checkout", "-q", "-b", hbranch], check=True)
+    hwt_real = os.path.realpath(hwt)
+    hook_env = {"SAPA_STATUS_ON_STAGE": HOOK, "CALLER_ONLY": "from-the-terminal"}
+
+    run(["--state", "busy"], hwt, status_dir, env_extra=hook_env)
+    if hook_lines() == []:
+        ok("on_stage: --state alone never runs the hook")
+    else:
+        bad("on_stage: --state ran the hook: %r" % hook_lines())
+
+    r = run(["--stage", "plan"], hwt, status_dir, env_extra=hook_env, cwd=hwt)
+    lines = hook_lines()
+    want = "|".join([hstream, hbranch, os.path.abspath(hwt), "plan", "", "busy",
+                     "from-the-terminal"])
+    if r.returncode == 0 and len(lines) == 1 and lines[0].startswith(want + "|"):
+        ok("on_stage: the first stage runs the hook with every SAPA_* variable")
+    else:
+        bad("on_stage: first stage (rc=%d) lines=%r want %r" % (r.returncode, lines, want))
+    if lines and os.path.realpath(lines[0].rsplit("|", 1)[1]) == hwt_real:
+        ok("on_stage: the hook inherits the caller's cwd")
+    else:
+        bad("on_stage: hook cwd wrong: %r" % lines)
+    if r.stdout == "" and "hook-said-this" in r.stderr:
+        ok("on_stage: what the hook prints goes to stderr, not sapa status stdout")
+    else:
+        bad("on_stage: stdout carried %r" % r.stdout)
+
+    r = run(["--stage", "plan"], hwt, status_dir, env_extra=hook_env)
+    if r.returncode == 0 and len(hook_lines()) == 1:
+        ok("on_stage: re-asserting the same stage does not re-run the hook")
+    else:
+        bad("on_stage: same stage re-ran the hook: %r" % hook_lines())
+
+    r = run(["--stage", "build"], hwt, status_dir, env_extra=hook_env)
+    lines = hook_lines()
+    if r.returncode == 0 and len(lines) == 2 and lines[1].split("|")[3:5] == ["build", "plan"]:
+        ok("on_stage: a changed stage runs it with SAPA_PREVIOUS_STAGE set")
+    else:
+        bad("on_stage: changed stage lines=%r" % lines)
+
+    for flags in (["--active"], ["--notification"], ["--report"], ["--clear"]):
+        run(flags, hwt, status_dir, env_extra=hook_env, stdin="")
+    if len(hook_lines()) == 2:
+        ok("on_stage: --active/--notification/--report/--clear never run the hook")
+    else:
+        bad("on_stage: a non-stage flag ran the hook: %r" % hook_lines())
+
+    # No override and no settings file: behaviour is exactly as before.
+    os.remove(hook_log)
+    r = run(["--stage", "gate"], hwt, status_dir)
+    if r.returncode == 0 and hook_lines() == [] and r.stderr == "":
+        ok("on_stage: with no setting, no hook runs and nothing is printed")
+    else:
+        bad("on_stage: unset ran something (rc=%d, %r, %r)" % (r.returncode, hook_lines(), r.stderr))
+
+    # The setting is read from ~/.sapa/settings.yaml, quotes stripped, and the
+    # settings file `sapa settings init` writes leaves it off as it stands.
+    settings_dir = os.path.join(SANDBOX_HOME, ".sapa")
+    settings = os.path.join(settings_dir, "settings.yaml")
+    subprocess.run([SETTINGS, "init", "--force"], check=True, stdout=subprocess.DEVNULL,
+                   env=dict(os.environ, HOME=SANDBOX_HOME))
+    with open(settings, encoding="utf-8") as f:
+        template = f.read()
+    r = run(["--stage", "submit"], hwt, status_dir)
+    if "# on_stage:" in template and hook_lines() == [] and r.stderr == "":
+        ok("on_stage: a fresh `sapa settings init` file leaves the hook off")
+    else:
+        bad("on_stage: init template ran the hook: %r %r" % (hook_lines(), r.stderr))
+    with open(settings, "w", encoding="utf-8") as f:
+        f.write("opener: code -n\non_stage: '" + HOOK + "'\n")
+    r = run(["--stage", "watch"], hwt, status_dir)
+    lines = hook_lines()
+    if r.returncode == 0 and len(lines) == 1 and lines[0].split("|")[3:5] == ["watch", "submit"]:
+        ok("on_stage: the hook is read from ~/.sapa/settings.yaml (quotes stripped)")
+    else:
+        bad("on_stage: settings hook (rc=%d) lines=%r err=%r" % (r.returncode, lines, r.stderr))
+    r = run(["--stage", "plan"], hwt, status_dir, env_extra={"SAPA_STATUS_ON_STAGE": ""})
+    if r.returncode == 0 and len(hook_lines()) == 1:
+        ok("on_stage: an empty SAPA_STATUS_ON_STAGE turns the configured hook off")
+    else:
+        bad("on_stage: empty override still ran the hook: %r" % hook_lines())
+
+    # A value that is shell with its own quoting at both ends keeps it: only a
+    # single wrapping pair of quotes is stripped.
+    quoted_log = os.path.join(d, "quoted.log")
+    with open(settings, "w", encoding="utf-8") as f:
+        f.write('on_stage: "printf" "%s\\n" "$SAPA_STAGE" > "' + quoted_log + '"\n')
+    r = run(["--stage", "build"], hwt, status_dir)
+    got = open(quoted_log, encoding="utf-8").read() if os.path.exists(quoted_log) else None
+    if r.returncode == 0 and got == "build\n":
+        ok("on_stage: a value quoted at both ends keeps its own shell quoting")
+    else:
+        bad("on_stage: shell-quoted value mangled (got %r, err %r)" % (got, r.stderr))
+    os.remove(settings)
+
+    # --- on_stage failures warn and never fail sapa status ---
+    _, fwt, fbranch = make_stream(os.path.join(d, "hookfail"), branch="149-failing")
+    stages = iter(["plan", "build", "gate", "submit", "watch"])
+
+    def failing(command, timeout=None):
+        extra = {"SAPA_STATUS_ON_STAGE": command}
+        if timeout:
+            extra["SAPA_STATUS_HOOK_TIMEOUT"] = timeout
+        stage = next(stages)
+        started = time.monotonic()
+        r = run(["--stage", stage], fwt, status_dir, env_extra=extra)
+        return r, stage, time.monotonic() - started
+
+    r, stage, _ = failing("exit 3")
+    if (r.returncode == 0 and "on_stage hook exited 3" in r.stderr
+            and read_entry(status_dir, fbranch).get("stage") == stage):
+        ok("on_stage: a non-zero hook warns, records the stage, exits 0")
+    else:
+        bad("on_stage: failing hook (rc=%d, %r)" % (r.returncode, r.stderr))
+
+    r, stage, _ = failing("sapa-no-such-hook-command")
+    if (r.returncode == 0 and "on_stage hook exited 127" in r.stderr
+            and read_entry(status_dir, fbranch).get("stage") == stage):
+        ok("on_stage: a missing command warns, records the stage, exits 0")
+    else:
+        bad("on_stage: missing hook (rc=%d, %r)" % (r.returncode, r.stderr))
+
+    # A slow hook is killed at the timeout, child processes and all: the sleep
+    # outlives its shell unless the whole process group goes.
+    r, stage, took = failing("sleep 30; echo late", timeout="0.5")
+    if (r.returncode == 0 and "ran past 0.5s" in r.stderr and took < 10
+            and read_entry(status_dir, fbranch).get("stage") == stage):
+        ok("on_stage: a slow hook is killed at the timeout and warns, exits 0")
+    else:
+        bad("on_stage: slow hook (rc=%d, took %.1fs, %r)" % (r.returncode, took, r.stderr))
 
 print()
 print("%d/%d passed" % (pass_, pass_ + fail))

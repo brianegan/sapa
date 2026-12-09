@@ -66,11 +66,22 @@ else
   bad "init output is valid YAML with everything commented out"
 fi
 
-# Both workflow keys appear as commented entries, so the file is its own menu.
-for key in opener closer; do
+# Every workflow key appears as a commented entry, so the file is its own menu.
+for key in opener closer on_stage; do
   present=no
   grep -qE "^# ?${key}:" "$fresh/.sapa/settings.yaml" && present=yes
   check "init documents $key" "yes" "$present"
+done
+
+# Every workflow key is documented for readers as well as in the template: the
+# README's personal-settings list and the PRD's decision record both name it.
+repo="$(cd "$(dirname "$SETTINGS")/.." && pwd)"
+for key in opener closer on_stage; do
+  for doc in README.md PRD.md; do
+    present=no
+    grep -q "\`${key}:\`" "$repo/$doc" && present=yes
+    check "$doc documents $key" "yes" "$present"
+  done
 done
 
 # The closer example names the closer that ships with sapa.

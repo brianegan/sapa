@@ -35,6 +35,24 @@ flow, after handling an interruption that invalidated a green gate) writes the
 stage it wants resumed instead of leaving the old one to be second-guessed at read
 time.
 
+Being told rather than polling: set `on_stage:` in the personal
+`~/.sapa/settings.yaml` (never `.sapa.yaml`) to a command, and `--stage` runs it
+once the file is written, but only when the stage differs from the one already on
+file, so a phase re-asserting its stage does not re-fire it. It runs through
+`/bin/sh -c` as a child of this process, inheriting its environment and cwd (so a
+hook called from an agent's terminal sees `REX_BLOCK`, `TMUX_PANE` and the like),
+with these added:
+
+    SAPA_STREAM  SAPA_BRANCH  SAPA_WORKTREE  SAPA_STAGE
+    SAPA_PREVIOUS_STAGE (empty on the first write)  SAPA_STATE (empty if unset)
+
+It is best-effort: a non-zero exit, a missing command, or a hook still running
+after 5 seconds (SAPA_STATUS_HOOK_TIMEOUT overrides it; the hook's process group
+is killed) warns on stderr and still exits 0. Its stdout goes to stderr. Only
+`--stage` fires it; run-state writes and `--clear` never do.
+`SAPA_STATUS_ON_STAGE` overrides the setting whenever it is set, and an empty
+value turns the hook off (the tests use it so they never run a real hook).
+
 Self-guarding: the run-state hooks fire in *every* Claude session, not just sapa
 ones. This resolves the stream by walking up for a `.bare` project root (the sapa
 worktree layout); outside a sapa stream it does nothing and exits 0, so the global
@@ -72,12 +90,20 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
+import signal
 import subprocess
 import sys
 from datetime import datetime, timezone
 
 STATES = ["busy", "idle", "needs-you"]
 STAGES = ["plan", "build", "gate", "submit", "watch"]
+
+# How long the `on_stage:` hook may run before it is killed. Long enough for a
+# multiplexer to rename a tab, short enough that a hung hook never stalls the
+# phase skill that recorded the stage. SAPA_STATUS_HOOK_TIMEOUT overrides it (the
+# tests use a short one rather than sleeping for five seconds).
+HOOK_TIMEOUT = 5.0
 
 
 def find_stream(start: str):
@@ -141,6 +167,97 @@ def save(path: str, data: dict) -> None:
 
 def now() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def read_setting(key: str) -> str:
+    """Best-effort read of one flat key from $HOME/.sapa/settings.yaml.
+
+    Reads the file itself rather than forking `sapa settings -p`, which only
+    prints the same file, but applies the same line-oriented match `sapa
+    teardown` uses rather than a YAML parser: the first `key: value` line wins
+    and trailing space is stripped. One layer of matching quotes is stripped too,
+    unless the quote also appears inside, so a value that is shell, such as
+    `"$HOME/bin/hook" "$SAPA_STAGE"`, keeps its own quoting. A missing or
+    unreadable file, or an unset HOME (which `sapa settings` refuses too), reads
+    as unset.
+    """
+    home = os.environ.get("HOME")
+    if not home:
+        return ""
+    path = os.path.join(home, ".sapa", "settings.yaml")
+    pattern = re.compile(r"^\s*" + re.escape(key) + r":\s*(.+)$")
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            for line in f:
+                m = pattern.match(line.rstrip("\n"))
+                if not m:
+                    continue
+                value = m.group(1).rstrip()
+                if (len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'"
+                        and value[0] not in value[1:-1]):
+                    value = value[1:-1]
+                return value
+    except (OSError, ValueError):
+        pass
+    return ""
+
+
+def on_stage_command() -> str:
+    """The `on_stage:` command, or "" for none.
+
+    SAPA_STATUS_ON_STAGE wins whenever it is set, even to an empty value, so a
+    test or a one-off call can turn the hook off without sandboxing HOME.
+    Otherwise it is the personal `on_stage:` setting — never `.sapa.yaml`, since
+    which terminal or switcher someone runs is theirs, not the project's.
+    """
+    if "SAPA_STATUS_ON_STAGE" in os.environ:
+        return os.environ["SAPA_STATUS_ON_STAGE"].strip()
+    return read_setting("on_stage")
+
+
+def hook_timeout() -> float:
+    try:
+        value = float(os.environ.get("SAPA_STATUS_HOOK_TIMEOUT", ""))
+        return value if value > 0 else HOOK_TIMEOUT
+    except ValueError:
+        return HOOK_TIMEOUT
+
+
+def run_on_stage(command: str, variables: dict) -> None:
+    """Run the `on_stage:` hook, best-effort.
+
+    It runs through `/bin/sh -c` as a child of this process, inheriting its
+    environment and cwd — so a hook called from an agent's terminal sees whatever
+    that terminal exported and can target "the tab I'm in" — with the SAPA_*
+    variables added. Its stdout goes to our stderr, since callers read `sapa
+    status` stdout. It gets its own process group so a timeout kills the whole
+    hook, not just the shell in front of it. Nothing it does fails the caller.
+    """
+    env = dict(os.environ)
+    env.update(variables)
+    try:
+        proc = subprocess.Popen(
+            ["/bin/sh", "-c", command], env=env,
+            stdin=subprocess.DEVNULL, stdout=sys.stderr.fileno(),
+            preexec_fn=os.setpgrp,
+        )
+    except OSError as e:
+        print(f"sapa status: could not run the on_stage hook: {e}", file=sys.stderr)
+        return
+    timeout = hook_timeout()
+    try:
+        rc = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        proc.wait()
+        print(f"sapa status: the on_stage hook ran past {timeout:g}s; killed it",
+              file=sys.stderr)
+        return
+    if rc != 0:
+        print(f"sapa status: the on_stage hook exited {rc}", file=sys.stderr)
 
 
 def notification_message() -> str:
@@ -276,6 +393,7 @@ def main(argv: list[str]) -> int:
         return 0
 
     data = load(path)
+    previous_stage = data.get("stage") or ""
     data["branch"] = branch_of(worktree, basename)
     if args.state:
         data["state"] = args.state
@@ -287,6 +405,23 @@ def main(argv: list[str]) -> int:
     except OSError as e:
         # Never fail the caller (a hook must not break the session) — warn and move on.
         print(f"sapa status: could not write {path}: {e}", file=sys.stderr)
+        return 0
+
+    # Tell a tool that wants to be told, rather than poll the file. Only on a
+    # stage that actually changed, so a phase skill re-asserting its stage does
+    # not re-fire it, and only after the save, so the hook never announces a
+    # stage the file does not hold.
+    if args.stage and args.stage != previous_stage:
+        command = on_stage_command()
+        if command:
+            run_on_stage(command, {
+                "SAPA_STREAM": basename,
+                "SAPA_BRANCH": data["branch"],
+                "SAPA_WORKTREE": worktree,
+                "SAPA_STAGE": args.stage,
+                "SAPA_PREVIOUS_STAGE": previous_stage,
+                "SAPA_STATE": data.get("state") or "",
+            })
     return 0
 
 

@@ -510,6 +510,38 @@ me through my existing notification hook, which opens the right window on click.
   sessions. Only the sapa (producer) side is in this change; the Jump (consumer)
   side — matching a window to a stream by title and rendering the badge — is a
   separate change in that repo, built against this contract.
+- **Stage hook (#149).** The registry serves a consumer that polls. A tool that
+  wants to be *told*, such as a terminal multiplexer that shows each stream as a
+  tab and renames it when the phase moves, gets a third personal, opt-in key
+  beside `opener:` and `closer:`: `on_stage:` in `~/.sapa/settings.yaml`, never
+  `.sapa.yaml`, because which terminal someone runs is theirs. `sapa status
+  --stage` runs it after writing the file, and only when the stage differs from
+  the one on file before the write, so a phase re-asserting its stage does not
+  re-fire it. It runs through `/bin/sh -c` as a child of `sapa status`, inheriting
+  the caller's environment and cwd, because the phase skills call `sapa status`
+  from the agent's own terminal and that is how a hook reaches "the tab I'm in"
+  (`REX_BLOCK`, `TMUX_PANE`, ...) with no lookup. Unlike the opener and closer it
+  takes no positional argument: its input is environment variables (`SAPA_STREAM`,
+  `SAPA_BRANCH`, `SAPA_WORKTREE`, `SAPA_STAGE`, `SAPA_PREVIOUS_STAGE`,
+  `SAPA_STATE`), so a shell lets a one-line value use them inline. It is
+  best-effort like the closer: a failing or missing command warns, and a hook
+  still running after 5 seconds has its process group killed; `sapa status` exits
+  0 regardless, since it must never break the phase that called it. Its stdout is
+  sent to stderr, since callers read `sapa status` stdout. Scope is stage only:
+  run-state changes on nearly every turn, Claude Code hooks already expose it, and
+  a sibling `on_state:` key can follow without redesign. `--clear` fires nothing,
+  because the closer already removes the tab at teardown. The key is flat rather
+  than a `hooks:` map because settings are read with a line-oriented match, not a
+  YAML parser. `SAPA_STATUS_ON_STAGE` overrides the setting whenever it is set,
+  an empty value disabling it, so tests and one-off calls never run a real hook.
+  `SAPA_STATUS_HOOK_TIMEOUT` overrides the 5 seconds, so the slow-hook test need
+  not sleep that long. `sapa status` reads the settings file itself, with the same
+  `key: value` line match teardown applies to `sapa settings -p`, rather than
+  forking `sapa-settings`: that command only prints the same fixed file, and
+  reading it directly avoids resolving another executable in a process the global
+  hooks also run. It strips a wrapping pair of quotes only when that quote does not
+  also appear inside, because this value is shell and `"$HOME/bin/hook"
+  "$SAPA_STAGE"` must keep its own quoting.
 
 ## Testing Decisions
 
