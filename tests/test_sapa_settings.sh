@@ -73,6 +73,17 @@ for key in opener closer on_stage; do
   check "init documents $key" "yes" "$present"
 done
 
+# Every workflow key is documented for readers as well as in the template: the
+# README's personal-settings list and the PRD's decision record both name it.
+repo="$(cd "$(dirname "$SETTINGS")/.." && pwd)"
+for key in opener closer on_stage; do
+  for doc in README.md PRD.md; do
+    present=no
+    grep -q "\`${key}:\`" "$repo/$doc" && present=yes
+    check "$doc documents $key" "yes" "$present"
+  done
+done
+
 # The closer example names the closer that ships with sapa.
 if grep -q "sapa close code" "$fresh/.sapa/settings.yaml"; then
   ok "init points closer at sapa close code"

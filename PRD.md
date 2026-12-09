@@ -534,6 +534,14 @@ me through my existing notification hook, which opens the right window on click.
   than a `hooks:` map because settings are read with a line-oriented match, not a
   YAML parser. `SAPA_STATUS_ON_STAGE` overrides the setting whenever it is set,
   an empty value disabling it, so tests and one-off calls never run a real hook.
+  `SAPA_STATUS_HOOK_TIMEOUT` overrides the 5 seconds, so the slow-hook test need
+  not sleep that long. `sapa status` reads the settings file itself, with the same
+  `key: value` line match teardown applies to `sapa settings -p`, rather than
+  forking `sapa-settings`: that command only prints the same fixed file, and
+  reading it directly avoids resolving another executable in a process the global
+  hooks also run. It strips a wrapping pair of quotes only when that quote does not
+  also appear inside, because this value is shell and `"$HOME/bin/hook"
+  "$SAPA_STAGE"` must keep its own quoting.
 
 ## Testing Decisions
 

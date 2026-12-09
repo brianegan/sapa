@@ -170,14 +170,21 @@ def now() -> str:
 
 
 def read_setting(key: str) -> str:
-    """Best-effort read of one flat key from ~/.sapa/settings.yaml.
+    """Best-effort read of one flat key from $HOME/.sapa/settings.yaml.
 
-    The same line-oriented match `sapa teardown` applies to `sapa settings -p`
-    rather than a YAML parser: the first `key: value` line wins, trailing space
-    and one layer of matching quotes are stripped, and a missing or unreadable
-    file reads as unset.
+    Reads the file itself rather than forking `sapa settings -p`, which only
+    prints the same file, but applies the same line-oriented match `sapa
+    teardown` uses rather than a YAML parser: the first `key: value` line wins
+    and trailing space is stripped. One layer of matching quotes is stripped too,
+    unless the quote also appears inside, so a value that is shell, such as
+    `"$HOME/bin/hook" "$SAPA_STAGE"`, keeps its own quoting. A missing or
+    unreadable file, or an unset HOME (which `sapa settings` refuses too), reads
+    as unset.
     """
-    path = os.path.join(os.path.expanduser("~"), ".sapa", "settings.yaml")
+    home = os.environ.get("HOME")
+    if not home:
+        return ""
+    path = os.path.join(home, ".sapa", "settings.yaml")
     pattern = re.compile(r"^\s*" + re.escape(key) + r":\s*(.+)$")
     try:
         with open(path, "r", encoding="utf-8") as f:
@@ -186,7 +193,8 @@ def read_setting(key: str) -> str:
                 if not m:
                     continue
                 value = m.group(1).rstrip()
-                if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+                if (len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'"
+                        and value[0] not in value[1:-1]):
                     value = value[1:-1]
                 return value
     except (OSError, ValueError):

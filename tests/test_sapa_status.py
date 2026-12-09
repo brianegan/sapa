@@ -14,8 +14,10 @@ The registry is redirected with SAPA_STATUS_DIR so nothing touches the real
 need not be real git repos (git resolution falls back to the basename).
 """
 
+import atexit
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -43,6 +45,8 @@ def bad(msg):
 # Sandbox HOME for the whole file: `sapa status --stage` reads `on_stage:` from
 # ~/.sapa/settings.yaml, and a test must never run the developer's real hook.
 SANDBOX_HOME = tempfile.mkdtemp(prefix="sapa-status-home-")
+atexit.register(shutil.rmtree, SANDBOX_HOME, ignore_errors=True)
+SETTINGS = os.path.join(HERE, "..", "bin", "sapa-settings")
 
 
 def run(args, start, status_dir, stdin=None, env_extra=None, cwd=None):
@@ -313,7 +317,13 @@ with tempfile.TemporaryDirectory() as d:
         with open(hook_log, encoding="utf-8") as f:
             return f.read().splitlines()
 
-    _, hwt, hbranch = make_stream(os.path.join(d, "hook"), branch="149-hooked")
+    # A real git repo on a branch named differently from the worktree directory,
+    # so SAPA_STREAM (the basename) and SAPA_BRANCH (the branch) can't be swapped
+    # without a test noticing.
+    _, hwt, hstream = make_stream(os.path.join(d, "hook"), branch="149-hooked")
+    hbranch = "149-hooked-branch"
+    subprocess.run(["git", "init", "-q", hwt], check=True)
+    subprocess.run(["git", "-C", hwt, "checkout", "-q", "-b", hbranch], check=True)
     hwt_real = os.path.realpath(hwt)
     hook_env = {"SAPA_STATUS_ON_STAGE": HOOK, "CALLER_ONLY": "from-the-terminal"}
 
@@ -325,7 +335,7 @@ with tempfile.TemporaryDirectory() as d:
 
     r = run(["--stage", "plan"], hwt, status_dir, env_extra=hook_env, cwd=hwt)
     lines = hook_lines()
-    want = "|".join([hbranch, hbranch, os.path.abspath(hwt), "plan", "", "busy",
+    want = "|".join([hstream, hbranch, os.path.abspath(hwt), "plan", "", "busy",
                      "from-the-terminal"])
     if r.returncode == 0 and len(lines) == 1 and lines[0].startswith(want + "|"):
         ok("on_stage: the first stage runs the hook with every SAPA_* variable")
@@ -368,18 +378,19 @@ with tempfile.TemporaryDirectory() as d:
     else:
         bad("on_stage: unset ran something (rc=%d, %r, %r)" % (r.returncode, hook_lines(), r.stderr))
 
-    # The setting is read from ~/.sapa/settings.yaml, quotes stripped, and a
-    # commented-out line (as the init template ships it) leaves it off.
+    # The setting is read from ~/.sapa/settings.yaml, quotes stripped, and the
+    # settings file `sapa settings init` writes leaves it off as it stands.
     settings_dir = os.path.join(SANDBOX_HOME, ".sapa")
-    os.makedirs(settings_dir, exist_ok=True)
     settings = os.path.join(settings_dir, "settings.yaml")
-    with open(settings, "w", encoding="utf-8") as f:
-        f.write("# on_stage: " + HOOK + "\n")
-    run(["--stage", "submit"], hwt, status_dir)
-    if hook_lines() == []:
-        ok("on_stage: a commented-out key leaves the hook off")
+    subprocess.run([SETTINGS, "init", "--force"], check=True, stdout=subprocess.DEVNULL,
+                   env=dict(os.environ, HOME=SANDBOX_HOME))
+    with open(settings, encoding="utf-8") as f:
+        template = f.read()
+    r = run(["--stage", "submit"], hwt, status_dir)
+    if "# on_stage:" in template and hook_lines() == [] and r.stderr == "":
+        ok("on_stage: a fresh `sapa settings init` file leaves the hook off")
     else:
-        bad("on_stage: commented key ran the hook: %r" % hook_lines())
+        bad("on_stage: init template ran the hook: %r %r" % (hook_lines(), r.stderr))
     with open(settings, "w", encoding="utf-8") as f:
         f.write("opener: code -n\non_stage: '" + HOOK + "'\n")
     r = run(["--stage", "watch"], hwt, status_dir)
@@ -393,6 +404,18 @@ with tempfile.TemporaryDirectory() as d:
         ok("on_stage: an empty SAPA_STATUS_ON_STAGE turns the configured hook off")
     else:
         bad("on_stage: empty override still ran the hook: %r" % hook_lines())
+
+    # A value that is shell with its own quoting at both ends keeps it: only a
+    # single wrapping pair of quotes is stripped.
+    quoted_log = os.path.join(d, "quoted.log")
+    with open(settings, "w", encoding="utf-8") as f:
+        f.write('on_stage: "printf" "%s\\n" "$SAPA_STAGE" > "' + quoted_log + '"\n')
+    r = run(["--stage", "build"], hwt, status_dir)
+    got = open(quoted_log, encoding="utf-8").read() if os.path.exists(quoted_log) else None
+    if r.returncode == 0 and got == "build\n":
+        ok("on_stage: a value quoted at both ends keeps its own shell quoting")
+    else:
+        bad("on_stage: shell-quoted value mangled (got %r, err %r)" % (got, r.stderr))
     os.remove(settings)
 
     # --- on_stage failures warn and never fail sapa status ---
