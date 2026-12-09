@@ -11,11 +11,12 @@
 # teammate's machine, and a process key set here would quietly change the gate
 # the team agreed on.
 #
-# The workflow keys, both opt-in:
-#   opener:  a command `sapa worktree` runs on a new worktree
-#   closer:  a command `sapa teardown` runs to close a finished stream's window
+# The workflow keys, all opt-in:
+#   opener:    a command `sapa worktree` runs on a new worktree
+#   closer:    a command `sapa teardown` runs to close a finished stream's window
+#   on_stage:  a command `sapa status` runs when a stream's stage changes
 #
-# With no settings file, sapa opens and closes no windows at all.
+# With no settings file, sapa opens and closes no windows and runs no hooks.
 #
 # Unlike `sapa config` there is no walking up to do: the path is always
 # `~/.sapa/settings.yaml`, so a bare call prints it whether or not it exists.
@@ -36,7 +37,7 @@ if [ -z "${HOME:-}" ]; then
 fi
 path="$HOME/.sapa/settings.yaml"
 
-# The starter settings: both keys present but commented, each with a note on
+# The starter settings: every key present but commented, each with a note on
 # what it receives, so an untouched file changes nothing and doubles as the menu
 # of what can be turned on.
 write_template() {
@@ -59,6 +60,16 @@ write_template() {
 # it. `sapa close code` ships with sapa and closes the matching VS Code window
 # on macOS. Omit it and sapa leaves your windows alone.
 # closer: sapa close code
+
+# A command `sapa status` runs when it records a new lifecycle stage for a
+# stream (plan, build, gate, submit, watch), so a terminal or switcher can be
+# told instead of polling ~/.sapa/status. It runs through `sh -c` in the
+# caller's environment and directory, with SAPA_STREAM, SAPA_BRANCH,
+# SAPA_WORKTREE, SAPA_STAGE, SAPA_PREVIOUS_STAGE and SAPA_STATE set. It does not
+# run when a phase re-records the same stage. Best-effort: a failing or slow
+# hook (killed after 5 seconds) only warns. For example, to rename the tab the
+# agent runs in:
+# on_stage: rex window rename "$SAPA_STAGE $SAPA_STREAM"
 YAML
 }
 

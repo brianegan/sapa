@@ -66,8 +66,8 @@ else
   bad "init output is valid YAML with everything commented out"
 fi
 
-# Both workflow keys appear as commented entries, so the file is its own menu.
-for key in opener closer; do
+# Every workflow key appears as a commented entry, so the file is its own menu.
+for key in opener closer on_stage; do
   present=no
   grep -qE "^# ?${key}:" "$fresh/.sapa/settings.yaml" && present=yes
   check "init documents $key" "yes" "$present"

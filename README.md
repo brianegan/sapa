@@ -21,8 +21,9 @@ sapa settings init    # write a commented ~/.sapa/settings.yaml
 ```
 
 The settings file is yours alone: `opener:` opens each new worktree in your
-editor, `closer:` closes its window when the stream merges. Both are opt-in; with
-no settings file sapa manages worktrees and leaves your desktop alone.
+editor, `closer:` closes its window when the stream merges, and `on_stage:` tells
+your terminal when a stream moves to a new phase. All are opt-in; with no settings
+file sapa manages worktrees and leaves your desktop alone.
 Prerequisites and installer options are under [Install](#install).
 
 ### Project setup
@@ -366,8 +367,8 @@ Your half lives at `~/.sapa/settings.yaml`, one file per machine. `sapa settings
 init` writes a commented starter; `sapa settings` prints the path and
 `sapa settings -p` its contents.
 
-Both keys are opt-in, and the key being there is the opt-in. With no settings
-file sapa opens no windows and closes none, so a teammate who clones your project
+Every key is opt-in, and the key being there is the opt-in. With no settings
+file sapa opens no windows, closes none and runs no hooks, so a teammate who clones your project
 gets a tool that manages worktrees and leaves their desktop alone.
 
 - `opener:`: a command `sapa worktree` (and so `sapa start`) runs on a new
@@ -377,11 +378,24 @@ gets a tool that manages worktrees and leaves their desktop alone.
 - `closer:`: a command `sapa teardown` runs once it has removed a merged
   stream's worktree, with the worktree's basename as its argument, to close the
   window that was open on it. Omit it and your windows are left alone.
+- `on_stage:`: a command `sapa status --stage` runs when it records a stage
+  different from the one already on file, so a terminal or switcher is told
+  instead of having to poll `~/.sapa/status`. It runs through `sh -c` in the
+  caller's environment and directory, so it sees what the agent's terminal
+  exported (`REX_BLOCK`, `TMUX_PANE`, ...), with `SAPA_STREAM`, `SAPA_BRANCH`,
+  `SAPA_WORKTREE`, `SAPA_STAGE`, `SAPA_PREVIOUS_STAGE` (empty on the first write)
+  and `SAPA_STATE` set. Omit it and no hook runs.
 
 ```yaml
 opener: code -n
 closer: sapa close code
+on_stage: rex window rename "$SAPA_STAGE $SAPA_STREAM"
 ```
+
+For tmux, `on_stage: tmux rename-window -t "$TMUX_PANE" "$SAPA_STAGE $SAPA_STREAM"`
+does the same. The hook is best-effort: a failing command, a missing one, or one
+still running after 5 seconds (it is killed) prints a warning and the stage is
+recorded anyway, so a broken hook never breaks the phase that called it.
 
 `sapa close code` is the one closer that ships with sapa: VS Code on macOS,
 best-effort. It presses the close button of the single window whose title
@@ -527,7 +541,11 @@ editor puts in its window title, the join a switcher matches windows on):
 
 Reading this registry and rendering the badge lives in the switcher.
 [Jump](https://github.com/brianegan/jump) is the reference consumer; any tool
-that can match a window to a stream by title and read the JSON can use it.
+that can match a window to a stream by title and read the JSON can use it. A tool
+that would rather be told than poll, such as a terminal multiplexer that shows
+each stream as a tab, can use the `on_stage:` hook in your
+[personal settings](#personal-settings) instead: `sapa status` runs it each time a
+stream's stage changes.
 
 ## Prior art
 
